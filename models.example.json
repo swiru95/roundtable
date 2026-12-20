@@ -1,0 +1,39 @@
+{
+  "default": "claude:sonnet",
+  "allowedRoots": [],
+  "sources": {
+    "claude": {
+      "provider": "claude-cli"
+    },
+    "gemini": {
+      "provider": "agy"
+    },
+    "local": {
+      "provider": "openai",
+      "baseUrl": "https://llm.example.com:8443/v1",
+      "caFile": "/path/to/ca.pem",
+      "group": "local",
+      "apiKeyCommand": "pass show llm/api-key",
+      "defaults": {
+        "timeoutMs": 600000
+      }
+    }
+  },
+  "enabled": [
+    "claude:opus",
+    "claude:sonnet",
+    "claude:haiku",
+    "gemini:4-hydrogen-high",
+    "local:Coder",
+    "local:Thinker"
+  ],
+  "overrides": {
+    "local:Thinker": {
+      "timeoutMs": 1200000,
+      "maxTokens": 16384,
+      "retryDelayMs": 8000,
+      "description": "Slow deliberate reasoning. First call loads the model and unloads Coder."
+    }
+  },
+  "models": {}
+}

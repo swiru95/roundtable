@@ -1,0 +1,124 @@
+{
+  "name": "roundtable",
+  "displayName": "Roundtable",
+  "description": "Let Claude, Gemini or a local model hand work to subagents on other models you choose, using your existing subscriptions (no API keys). MCP server + model picker for VS Code.",
+  "version": "0.2.0",
+  "publisher": "swiru",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.101.0",
+    "node": ">=20"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "bin": {
+    "roundtable-mcp": "server/mcp-server.js"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "scripts": {
+    "test": "node --test --test-timeout=60000 test/*.test.js"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "roundtable.pickDefault",
+        "title": "Roundtable: Choose Default Subagent Model"
+      },
+      {
+        "command": "roundtable.addModel",
+        "title": "Roundtable: Add Hand-Written Model\u2026"
+      },
+      {
+        "command": "roundtable.removeModel",
+        "title": "Roundtable: Remove Hand-Written Model\u2026"
+      },
+      {
+        "command": "roundtable.checkLogins",
+        "title": "Roundtable: Sign In / Check Logins"
+      },
+      {
+        "command": "roundtable.testModel",
+        "title": "Roundtable: Test Model\u2026"
+      },
+      {
+        "command": "roundtable.installClaudeCode",
+        "title": "Roundtable: Register MCP Server with Claude Code"
+      },
+      {
+        "command": "roundtable.openConfig",
+        "title": "Roundtable: Open models.json"
+      },
+      {
+        "command": "roundtable.showAgent",
+        "title": "Roundtable: Show Agent Result"
+      },
+      {
+        "command": "roundtable.refresh",
+        "title": "Roundtable: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "roundtable.chooseModels",
+        "title": "Roundtable: Choose Which Models Are On\u2026"
+      },
+      {
+        "command": "roundtable.refreshModels",
+        "title": "Roundtable: Fetch Models From Signed-In Accounts",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "roundtable.showUsage",
+        "title": "Roundtable: Show Token Usage",
+        "icon": "$(graph)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "roundtable",
+          "title": "Roundtable",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "roundtable": [
+        {
+          "id": "roundtable.tree",
+          "name": "Models & Agents"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "roundtable.refreshModels",
+          "when": "view == roundtable.tree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "roundtable.showUsage",
+          "when": "view == roundtable.tree",
+          "group": "navigation@2"
+        },
+        {
+          "command": "roundtable.refresh",
+          "when": "view == roundtable.tree",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "roundtable.mcp",
+        "label": "Roundtable"
+      }
+    ]
+  }
+}
