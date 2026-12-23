@@ -3,6 +3,7 @@
 // Ask each configured source which models it offers and cache the answer in STATE_DIR/discovered.json.
 //   claude-cli  signed-in check, aliases (opus/sonnet/haiku) + pinned ids Claude Code itself knows about
 //   agy         `agy models`
+//   copilot-cli the account's model list, over the Agent Client Protocol
 //   openai      GET <baseUrl>/models on a self-hosted server
 // A failed source keeps its previous model list and records the error, so signing out never empties the UI.
 const fs = require('fs');
@@ -10,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const registry = require('./registry');
-const { getJson, resolveKey } = require('./providers');
+const { getJson, resolveKey, copilotModels } = require('./providers');
 
 const run = (cmd, args, timeout = 45_000) => new Promise((resolve) =>
   execFile(cmd, args, { timeout, maxBuffer: 1 << 20 }, (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') })));
@@ -71,6 +72,13 @@ async function discoverOne(name, src) {
     });
     if (!models.length) throw new Error('agy models returned no models');
     return [{ id: 'default', name: 'default', label: 'agy default (whatever Google picks)' }, ...models];
+  }
+  if (src.provider === 'copilot-cli') {
+    const models = (await copilotModels(src.command))
+      .filter((m) => !m._meta || !m._meta.copilotEnablement || m._meta.copilotEnablement === 'enabled')
+      .map((m) => ({ id: m.modelId, name: m.modelId, label: m._meta && m._meta.copilotUsage ? `${m.name} (${m._meta.copilotUsage} premium)` : m.name || m.modelId }));
+    if (!models.length) throw new Error('copilot listed no models (is Copilot enabled for this account?)');
+    return models;
   }
   if (src.provider === 'openai') {
     let headers = {};

@@ -12,7 +12,7 @@ const CONFIG_PATH = process.env.ROUNDTABLE_CONFIG ||
 const STATE_DIR = process.env.ROUNDTABLE_STATE ||
   path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'roundtable');
 
-const PROVIDERS = ['claude-cli', 'agy', 'openai'];
+const PROVIDERS = ['claude-cli', 'agy', 'copilot-cli', 'openai'];
 
 // The extension and the MCP server (separate processes) both read and write these files, so a write is a temp file
 // plus rename: a reader sees the old file or the new one, never half of it. Config and state hold task text and
@@ -62,7 +62,7 @@ function validate(name, m) {
 }
 
 // Public view of a model (no secrets, says whether it is usable right now).
-const CLI = { 'claude-cli': 'claude', agy: 'agy' };
+const CLI = { 'claude-cli': 'claude', agy: 'agy', 'copilot-cli': 'copilot' };
 const binCache = new Map(); // binary -> { ok, at }; a sidebar redraw must not spawn a shell per model
 function binOk(m) {
   const bin = m.command || CLI[m.provider];
@@ -93,7 +93,7 @@ const DISCOVERED_PATH = path.join(STATE_DIR, 'discovered.json');
 function loadDiscovered() { try { return JSON.parse(fs.readFileSync(DISCOVERED_PATH, 'utf8')); } catch { return {}; } }
 function saveDiscovered(d) { privateDir(STATE_DIR); atomicWrite(DISCOVERED_PATH, JSON.stringify(d, null, 2)); }
 
-const KIND_NOTE = { 'claude-cli': 'Hosted: file contents go to Anthropic.', agy: 'Hosted: file contents go to Google.', openai: 'Self-hosted endpoint.' };
+const KIND_NOTE = { 'claude-cli': 'Hosted: file contents go to Anthropic.', agy: 'Hosted: file contents go to Google.', 'copilot-cli': 'Hosted: file contents go to GitHub Copilot.', openai: 'Self-hosted endpoint.' };
 
 // Every model known to Roundtable, enabled or not: hand-written ones first, then discovered ones.
 function entries() {
@@ -148,7 +148,7 @@ function setEnabled(name, on) {
 function ensureSources() {
   const cfg = load();
   if (cfg.sources) return false;
-  cfg.sources = { claude: { provider: 'claude-cli' }, gemini: { provider: 'agy' } };
+  cfg.sources = { claude: { provider: 'claude-cli' }, gemini: { provider: 'agy' }, copilot: { provider: 'copilot-cli' } };
   save(cfg);
   return true;
 }

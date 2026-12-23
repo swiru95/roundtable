@@ -1,11 +1,14 @@
 'use strict';
-// Three provider kinds:
+// Four provider kinds:
 //   openai     any OpenAI-compatible /chat/completions endpoint (llama.cpp, Ollama, vLLM, ...).
 //              Runs our own tool loop (server/agent.js), so the path policy in tools.js applies.
 //   claude-cli `claude -p --model X`: a full Claude Code agent on your Claude subscription login.
 //   agy        `agy -p`: Google Antigravity CLI on your Google account login (Gemini subscription).
-//   Both CLIs do their own sign-in and keep their own credentials; Roundtable never sees a token.
+//   copilot-cli `copilot`: GitHub Copilot CLI on its own login, or your `gh` login.
+//   The CLIs do their own sign-in and keep their own credentials; Roundtable never sees a token.
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const http = require('http');
 const https = require('https');
 const { spawn, execFile } = require('child_process');
@@ -187,4 +190,109 @@ function runAgy(model, { task, cwd, mode, signal }) {
   });
 }
 
-module.exports = { postJson, getJson, openaiChat, runClaudeCli, runAgy, agyArgs, resolveKey, normUsage, CLAUDE_TOOLS, claudeDeny };
+// copilot: `--available-tools` is the hard tool set (no shell and no sub-agents outside exec mode). `grep` is left out
+// on purpose: it searches files that the read deny rules block, so it would leak secrets.
+const COPILOT_TOOLS = { read: 'view,glob', edit: 'view,glob,create,edit', exec: 'view,glob,create,edit,bash,read_bash,write_bash,stop_bash,list_bash' };
+const COPILOT_ALLOW = { read: [], edit: ['write'], exec: ['write', 'shell'] };
+
+function copilotArgs(model, mode, usageFile) {
+  const args = ['--output-format', 'json', '--no-ask-user', '--no-auto-update', '--no-custom-instructions',
+    '--disable-builtin-mcps', '--disallow-temp-dir', `--available-tools=${COPILOT_TOOLS[mode]}`,
+    ...COPILOT_ALLOW[mode].map((t) => `--allow-tool=${t}`),
+    ...tools.SECRET_GLOBS.map((g) => `--deny-tool=read(${g})`),
+    ...(mode === 'read' ? [] : [...tools.SECRET_GLOBS, ...tools.WRITE_GLOBS].map((g) => `--deny-tool=write(${g})`))];
+  if (model.model && model.model !== 'auto') args.push(`--model=${model.model}`);
+  if (usageFile) args.push('--usage-output-file', usageFile);
+  return args;
+}
+
+// These variables widen permissions whatever the flags say, so the child never inherits them.
+function copilotEnv() {
+  const env = { ...process.env };
+  delete env.COPILOT_ALLOW_ALL;
+  delete env.COPILOT_ASSISTED_APPROVAL;
+  return env;
+}
+
+function readCopilotUsage(file) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const t = { input: 0, output: 0, cache_read: 0, cache_write: 0, thinking: 0 };
+    for (const { usage: u = {} } of Object.values(j.modelMetrics || {})) {
+      // copilot's inputTokens includes the cached ones; the ledger counts them separately
+      t.input += Math.max(0, (u.inputTokens || 0) - (u.cacheReadTokens || 0) - (u.cacheWriteTokens || 0));
+      t.output += u.outputTokens || 0;
+      t.cache_read += u.cacheReadTokens || 0;
+      t.cache_write += u.cacheWriteTokens || 0;
+      t.thinking += u.reasoningTokens || 0;
+    }
+    return { usage: normUsage(t), premium: j.totalPremiumRequestCost };
+  } catch { return { usage: {} }; }
+}
+
+const COPILOT_LOGIN = /no authentication information|not (logged|signed) in|authentication (required|failed)|copilot login/i;
+
+// The task goes over stdin, so it is never parsed as a flag and does not show in the process list.
+function runCopilot(model, { task, cwd, mode, signal }) {
+  return new Promise((resolve, reject) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-copilot-'));
+    const usageFile = path.join(tmp, 'usage.json');
+    const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
+    const child = spawn(model.command || 'copilot', copilotArgs(model, mode, usageFile), { cwd, env: copilotEnv(), stdio: ['pipe', 'pipe', 'pipe'], signal });
+    let out = '', err = '', timedOut = false;
+    const limit = model.timeoutMs || 15 * 60_000;
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, limit);
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => { err += d; });
+    child.stdin.on('error', () => { /* child exited early (EPIPE): its exit code tells the story */ });
+    child.on('error', (e) => { clearTimeout(timer); cleanup(); reject(e.code === 'ENOENT' ? new Error('copilot is not installed (brew install --cask copilot-cli)') : e); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const { usage, premium } = readCopilotUsage(usageFile);
+      cleanup();
+      if (timedOut) return reject(new Error(`copilot timed out after ${Math.round(limit / 60000)} min`));
+      let text = '', turns = 0, result;
+      for (const line of out.split('\n')) {
+        let ev; try { ev = JSON.parse(line); } catch { continue; }
+        if (ev.type === 'assistant.turn_start') turns++;
+        if (ev.type === 'assistant.message' && ev.data && ev.data.content) text = ev.data.content;
+        if (ev.type === 'result') result = ev;
+      }
+      const ok = code === 0 && result && result.exitCode === 0 && !!text;
+      if (!ok && COPILOT_LOGIN.test(err)) return reject(new Error('copilot is not signed in: run `copilot login` (or `gh auth login`)'));
+      if (!ok && !text) return reject(new Error(`copilot exited ${code}: ${(err.trim() || 'no reply').slice(0, 500)}`));
+      resolve({ text, turns, usage, isError: !ok, notes: premium ? `premium requests: ${premium}` : undefined });
+    });
+    child.stdin.end(task);
+  });
+}
+
+// The models this account may use, asked over the Agent Client Protocol (no prompt is sent, so it costs nothing).
+function copilotModels(command, timeoutMs = 45_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command || 'copilot', ['--acp', '--no-auto-update', '--disable-builtin-mcps'], { env: copilotEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = '', err = '', done = false;
+    const finish = (e, v) => { if (done) return; done = true; clearTimeout(timer); child.kill(); e ? reject(e) : resolve(v); };
+    const fail = (msg) => finish(new Error(COPILOT_LOGIN.test(msg) ? 'not signed in: run `copilot login` (or `gh auth login`)' : `copilot: ${msg.trim().slice(0, 200)}`));
+    const timer = setTimeout(() => finish(new Error('copilot did not list its models in time')), timeoutMs);
+    const send = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    child.stdin.on('error', () => {});
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (e) => finish(e.code === 'ENOENT' ? new Error('copilot is not installed (brew install --cask copilot-cli)') : e));
+    child.on('close', (code) => fail(err || `exited ${code} without listing models`));
+    child.stdout.on('data', (d) => {
+      buf += d;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        if (m.error) return fail(m.error.message || 'request failed');
+        if (m.id === 1) send(2, 'session/new', { cwd: os.homedir(), mcpServers: [] });
+        if (m.id === 2) return finish(null, (m.result && m.result.models && m.result.models.availableModels) || []);
+      }
+    });
+    send(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+  });
+}
+
+module.exports = { runCopilot, copilotArgs, copilotModels, COPILOT_TOOLS, postJson, getJson, openaiChat, runClaudeCli, runAgy, agyArgs, resolveKey, normUsage, CLAUDE_TOOLS, claudeDeny };
