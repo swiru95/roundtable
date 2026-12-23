@@ -19,10 +19,21 @@ const tools = require('./tools');
 // mode; a plain --allowedTools only pre-approves and left both usable). Its own Read/Edit/Write get the same deny
 // rules as our tool loop, generated from the same lists.
 const CLAUDE_TOOLS = { read: 'Read,Grep,Glob', edit: 'Read,Grep,Glob,Edit,Write', exec: 'Read,Grep,Glob,Edit,Write,Bash' };
-const claudeDeny = (mode) => [
+// `//abs/path` is Claude Code's syntax for an absolute rule; a deny rule wins over any allow, in the user's settings too.
+const claudeDeny = (mode, denyPaths = []) => [
   ...tools.SECRET_GLOBS.map((g) => `Read(**/${g})`),
   ...(mode === 'read' ? [] : [...tools.SECRET_GLOBS, ...tools.WRITE_GLOBS].flatMap((g) => [`Edit(**/${g})`, `Write(**/${g})`])),
+  ...denyPaths.flatMap((d) => [d, `${d}/**`].flatMap((g) => (mode === 'read' ? [`Read(/${g})`] : [`Read(/${g})`, `Edit(/${g})`, `Write(/${g})`]))),
 ].join(',');
+
+// What keeps a child inside its working directory. Never pre-approve Read/Edit/Write by bare name: that allows every
+// path on disk. `dontAsk` lets reads inside the directory through and refuses the rest, `acceptEdits` does the same for
+// edits, and either overrides a looser default mode in the user's settings. A shell (exec) cannot be confined.
+const CLAUDE_PERMISSIONS = {
+  read: ['--permission-mode', 'dontAsk'],
+  edit: ['--permission-mode', 'acceptEdits'],
+  exec: ['--permission-mode', 'acceptEdits', '--allowedTools', 'Bash'],
+};
 
 function postJson(urlStr, body, opts = {}) { return requestJson('POST', urlStr, body, opts); }
 function getJson(urlStr, opts = {}) { return requestJson('GET', urlStr, undefined, opts); }
@@ -118,14 +129,34 @@ async function openaiChat(model, messages, tools, { signal } = {}) {
 // Whole task delegated to Claude Code. Recursion guard: strict, empty MCP config so the child does not load
 // roundtable itself, and no Agent tool. --disable-slash-commands and --no-session-persistence keep the child lean
 // and leave no session file behind.
-function runClaudeCli(model, { task, system, cwd, mode, signal, onLog }) {
+// Environment of a `claude` child. `claude -p` gets the 1-hour prompt cache on a subscription, whose writes cost more than
+// the 5-minute ones; a subagent's turns are seconds apart, so ask for 5 minutes. An effort in the environment would
+// override --effort, so it is dropped when we set one.
+function claudeEnv(model, effort) {
+  const env = { ...process.env };
+  if (effort) delete env.CLAUDE_CODE_EFFORT_LEVEL;
+  env.CLAUDE_CODE_PROMPT_CACHE_TTL = model.cacheTtl || env.CLAUDE_CODE_PROMPT_CACHE_TTL || '5m';
+  if (model.autoCompactWindow) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(model.autoCompactWindow);
+  return env;
+}
+
+function claudeArgs(model, mode, system, effort) {
+  const args = ['-p', '--model', model.model, '--output-format', 'json',
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    // Ignore the repo's and the user's settings files: a project's hooks would otherwise run even in read mode, and an
+    // `@path` in the task (or a CLAUDE.md above the directory) would put outside files into the prompt with no tool call.
+    '--restricted',
+    '--tools', CLAUDE_TOOLS[mode], ...CLAUDE_PERMISSIONS[mode], '--disallowedTools', claudeDeny(mode, model.denyPaths),
+    '--disable-slash-commands', '--no-session-persistence'];
+  if (effort) args.push('--effort', effort);
+  if (model.maxBudgetUsd !== undefined) args.push('--max-budget-usd', String(model.maxBudgetUsd));
+  if (system) args.push('--append-system-prompt', system);
+  return args;
+}
+
+function runClaudeCli(model, { task, system, cwd, mode, effort, signal, onLog }) {
   return new Promise((resolve, reject) => {
-    const args = ['-p', '--model', model.model, '--output-format', 'json',
-      '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-      '--tools', CLAUDE_TOOLS[mode], '--allowedTools', CLAUDE_TOOLS[mode], '--disallowedTools', claudeDeny(mode),
-      '--disable-slash-commands', '--no-session-persistence'];
-    if (system) args.push('--append-system-prompt', system);
-    const child = spawn(model.command || 'claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], signal });
+    const child = spawn(model.command || 'claude', claudeArgs(model, mode, system, effort), { cwd, env: claudeEnv(model, effort), stdio: ['pipe', 'pipe', 'pipe'], signal });
     let out = '', err = '', timedOut = false;
     const limit = model.timeoutMs || 15 * 60_000;
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, limit);
@@ -140,8 +171,15 @@ function runClaudeCli(model, { task, system, cwd, mode, signal, onLog }) {
       try {
         const j = JSON.parse(out);
         onLog && onLog(`claude-cli finished, turns=${j.num_turns ?? '?'}`);
-        const u = j.usage || {};
-        resolve({ text: j.result ?? out, turns: j.num_turns, cost_usd: j.total_cost_usd,
+        // A run stopped at its budget reports zeros in `usage`; `modelUsage` still has what it consumed.
+        let u = j.usage || {};
+        if (!u.input_tokens && !u.output_tokens) {
+          const sum = (k) => Object.values(j.modelUsage || {}).reduce((t, m) => t + (m[k] || 0), 0);
+          u = { input_tokens: sum('inputTokens'), output_tokens: sum('outputTokens'), cache_read_input_tokens: sum('cacheReadInputTokens'), cache_creation_input_tokens: sum('cacheCreationInputTokens') };
+        }
+        const overBudget = j.subtype === 'error_max_budget_usd';
+        resolve({ text: j.result ?? (overBudget ? '' : out), turns: j.num_turns, cost_usd: j.total_cost_usd,
+          error: overBudget ? `stopped at maxBudgetUsd ${model.maxBudgetUsd}` : undefined,
           usage: normUsage({ input: u.input_tokens, output: u.output_tokens, cache_read: u.cache_read_input_tokens, cache_write: u.cache_creation_input_tokens }), isError: !!j.is_error });
       } catch { resolve({ text: out.trim(), usage: {}, isError: code !== 0 }); }
     });
@@ -151,19 +189,23 @@ function runClaudeCli(model, { task, system, cwd, mode, signal, onLog }) {
 
 // agy modes: read -> plan (read-only tools; anything needing approval is soft-denied headless),
 // edit -> accept-edits, exec -> approve everything (only reachable with allowExec).
-function agyArgs(model, task, mode) {
+// agy's Gemini ids carry their effort ("…-high"), and it refuses a different --effort beside one.
+const fixedEffort = (model) => model.provider === 'agy' && /-(minimal|low|medium|high|xhigh|max)$/.test(model.model || '');
+
+function agyArgs(model, task, mode, effort) {
   const args = [`--prompt=${task}`, '--output-format', 'json', '--print-timeout', model.timeout || '15m'];
   if (model.model && model.model !== 'default') args.push('--model', model.model);
   if (mode === 'read') args.push('--mode', 'plan');
   else if (mode === 'edit') args.push('--mode', 'accept-edits');
   else args.push('--dangerously-skip-permissions');
   if (model.sandbox) args.push('--sandbox');
+  if (effort && !fixedEffort({ ...model, provider: 'agy' })) args.push('--effort', effort);
   return args;
 }
 
-function runAgy(model, { task, cwd, mode, signal }) {
+function runAgy(model, { task, cwd, mode, effort, signal }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(model.command || 'agy', agyArgs(model, task, mode), { cwd, stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const child = spawn(model.command || 'agy', agyArgs(model, task, mode, effort), { cwd, stdio: ['ignore', 'pipe', 'pipe'], signal });
     let out = '', err = '';
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => { err += d; });
@@ -195,13 +237,14 @@ function runAgy(model, { task, cwd, mode, signal }) {
 const COPILOT_TOOLS = { read: 'view,glob', edit: 'view,glob,create,edit', exec: 'view,glob,create,edit,bash,read_bash,write_bash,stop_bash,list_bash' };
 const COPILOT_ALLOW = { read: [], edit: ['write'], exec: ['write', 'shell'] };
 
-function copilotArgs(model, mode, usageFile) {
+function copilotArgs(model, mode, usageFile, effort) {
   const args = ['--output-format', 'json', '--no-ask-user', '--no-auto-update', '--no-custom-instructions',
     '--disable-builtin-mcps', '--disallow-temp-dir', `--available-tools=${COPILOT_TOOLS[mode]}`,
     ...COPILOT_ALLOW[mode].map((t) => `--allow-tool=${t}`),
     ...tools.SECRET_GLOBS.map((g) => `--deny-tool=read(${g})`),
     ...(mode === 'read' ? [] : [...tools.SECRET_GLOBS, ...tools.WRITE_GLOBS].map((g) => `--deny-tool=write(${g})`))];
   if (model.model && model.model !== 'auto') args.push(`--model=${model.model}`);
+  if (effort) args.push(`--reasoning-effort=${effort}`);
   if (usageFile) args.push('--usage-output-file', usageFile);
   return args;
 }
@@ -233,12 +276,12 @@ function readCopilotUsage(file) {
 const COPILOT_LOGIN = /no authentication information|not (logged|signed) in|authentication (required|failed)|copilot login/i;
 
 // The task goes over stdin, so it is never parsed as a flag and does not show in the process list.
-function runCopilot(model, { task, cwd, mode, signal }) {
+function runCopilot(model, { task, cwd, mode, effort, signal }) {
   return new Promise((resolve, reject) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-copilot-'));
     const usageFile = path.join(tmp, 'usage.json');
     const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
-    const child = spawn(model.command || 'copilot', copilotArgs(model, mode, usageFile), { cwd, env: copilotEnv(), stdio: ['pipe', 'pipe', 'pipe'], signal });
+    const child = spawn(model.command || 'copilot', copilotArgs(model, mode, usageFile, effort), { cwd, env: copilotEnv(), stdio: ['pipe', 'pipe', 'pipe'], signal });
     let out = '', err = '', timedOut = false;
     const limit = model.timeoutMs || 15 * 60_000;
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, limit);
@@ -295,4 +338,4 @@ function copilotModels(command, timeoutMs = 45_000) {
   });
 }
 
-module.exports = { runCopilot, copilotArgs, copilotModels, COPILOT_TOOLS, postJson, getJson, openaiChat, runClaudeCli, runAgy, agyArgs, resolveKey, normUsage, CLAUDE_TOOLS, claudeDeny };
+module.exports = { runCopilot, copilotArgs, copilotModels, COPILOT_TOOLS, postJson, getJson, openaiChat, runClaudeCli, claudeArgs, claudeEnv, runAgy, agyArgs, fixedEffort, resolveKey, normUsage, CLAUDE_TOOLS, claudeDeny };

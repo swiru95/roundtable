@@ -152,7 +152,7 @@ class Tree {
       const it = new vscode.TreeItem(`${r.id} · ${r.model}`);
       const tok = r.usage ? ` · ${usage.fmt((r.usage.input || 0) + (r.usage.output || 0))} tok` : '';
       it.description = `${r.status}${r.status === 'running' ? ` (turn ${r.turns})` : ''}${tok} — ${r.task.replace(/\s+/g, ' ').slice(0, 50)}`;
-      it.iconPath = new vscode.ThemeIcon({ running: 'sync~spin', queued: 'clock', done: 'pass', failed: 'error', cancelled: 'circle-slash', incomplete: 'warning' }[r.status] || 'question');
+      it.iconPath = new vscode.ThemeIcon({ running: 'sync~spin', queued: 'clock', done: 'pass', failed: 'error', cancelled: 'circle-slash', refused: 'circle-slash', incomplete: 'warning' }[r.status] || 'question');
       it.command = { command: 'roundtable.showAgent', title: 'Show', arguments: [r.id] };
       return it;
     });

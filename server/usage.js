@@ -1,6 +1,6 @@
 'use strict';
 // Token accounting from the ledger (one line per finished agent). It counts what subagents consumed through
-// Roundtable only: not the main chat model, not your account-wide quota (neither CLI exposes that headless).
+// Roundtable only: not the main chat model and not your account-wide quota (for that, see quota.js).
 const ledger = require('./ledger');
 
 const KEYS = ['input', 'output', 'cache_read', 'cache_write', 'thinking'];

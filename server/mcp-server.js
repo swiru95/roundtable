@@ -6,6 +6,8 @@ const registry = require('./registry');
 const agent = require('./agent');
 const discover = require('./discover');
 const usage = require('./usage');
+const limits = require('./limits');
+const quota = require('./quota');
 
 const PROTOCOL = '2025-06-18';
 const SUPPORTED = [PROTOCOL, '2025-03-26', '2024-11-05'];
@@ -21,7 +23,9 @@ const TOOLS = [
   {
     name: 'spawn_agent',
     description: 'Delegate a self-contained task to a subagent running on a DIFFERENT model than yours. ' +
-      'The subagent has file tools confined to `cwd` and returns a final report. Write the task as a full brief: ' +
+      'Claude subagents load no CLAUDE.md, so put the project rules they need in the task. ' +
+      'The subagent\'s file tools are confined to `cwd` and it returns a final report, which comes back to you: for private data ' +
+      'use a model marked private and ask for a redacted summary. Write the task as a full brief: ' +
       'it sees nothing of this conversation. Default mode is read-only. Use background=true to run several agents in parallel, ' +
       'then collect each with agent_result. Review anything it changed (files_changed) before relying on it.',
     inputSchema: {
@@ -30,6 +34,7 @@ const TOOLS = [
         model: { type: 'string', description: 'Registry name from list_models. Omit for the user-chosen default.' },
         task: { type: 'string', description: 'Complete, self-contained instructions.' },
         cwd: { type: 'string', description: 'Working directory the agent is confined to. Default: the server cwd (the workspace).' },
+        effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Reasoning effort (Claude and Copilot; ignored for local models and for Gemini models whose name ends in an effort). Omit for the model\'s default. Lower is cheaper: start low and raise it only if the result fails your check.' },
         mode: { type: 'string', enum: ['read', 'edit', 'exec'], description: 'read (default): read/search only. edit: may write files in cwd. exec: may also run shell commands (only for models with allowExec).' },
         max_turns: { type: 'integer', minimum: 1, maximum: 100, description: 'Tool-loop limit, default 25. Applies to local (OpenAI-compatible) models only; Claude and Gemini run their own loop.' },
         background: { type: 'boolean', description: 'Return an id immediately instead of waiting.' },
@@ -47,13 +52,18 @@ const TOOLS = [
     description: 'Token usage of Roundtable subagents per model: today, last 7 days, all time. Does not include your own tokens or the account-wide quota.',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'limits',
+    description: 'What is left of each vendor\'s quota (asked live, no tokens used) and how much of the user\'s own limits is used. Check before a large fan-out, or after a "limit reached" error.',
+    inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Ignore the 5-minute cache.' } } },
+  },
   { name: 'list_agents', description: 'List recent subagents with status.', inputSchema: { type: 'object', properties: {} } },
   { name: 'cancel_agent', description: 'Cancel a running agent.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
 ];
 
 const text = (s, isError = false) => ({ content: [{ type: 'text', text: typeof s === 'string' ? s : JSON.stringify(s, null, 2) }], ...(isError ? { isError: true } : {}) });
 const brief = (r) => ({
-  id: r.id, model: r.model, status: r.status, turns: r.turns, usage: r.usage,
+  id: r.id, model: r.model, ...(r.effort ? { effort: r.effort } : {}), status: r.status, turns: r.turns, usage: r.usage,
   ...(r.files_changed && r.files_changed.length ? { files_changed: r.files_changed } : {}),
   ...(r.result !== undefined ? { result: r.result } : {}),
   ...(r.error ? { error: r.error } : {}),
@@ -74,9 +84,14 @@ async function callTool(name, a, ctx = {}) {
       await ensureDiscovered({ force: a.refresh, maxAgeMs: 86_400_000 });
       return text(registry.list());
     case 'usage': return text(usage.summarize());
+    case 'limits': {
+      const caps = registry.entries().filter((e) => e.enabled).map((e) => [e.name, Object.fromEntries(['maxBudgetUsd', 'maxRunTokens', 'maxToolChars', 'autoCompactWindow', 'maxTokens', 'timeoutMs']
+        .filter((k) => e.cfg[k] !== undefined).map((k) => [k, e.cfg[k]]))]).filter(([, c]) => Object.keys(c).length);
+      return text({ vendors: await quota.audit({ refresh: a.refresh }), your_limits: limits.status(agent.listAll()), ...(limits.unlisted().length ? { warning: `limits name models that are not listed now: ${limits.unlisted().join(', ')}` } : {}), per_run_caps: Object.fromEntries(caps) });
+    }
     case 'spawn_agent': {
       await ensureDiscovered(); // a first call before the cache exists must still find the ticked models
-      const { id, promise } = agent.start({ model: a.model, task: a.task, cwd: a.cwd, mode: a.mode, max_turns: a.max_turns });
+      const { id, promise } = agent.start({ model: a.model, task: a.task, cwd: a.cwd, mode: a.mode, max_turns: a.max_turns, effort: a.effort });
       if (ctx.onAgent) ctx.onAgent(id); // lets notifications/cancelled find the agent behind a pending request
       if (a.background) return text({ id, status: 'running', hint: 'call agent_result with this id (wait=true to block)' });
       return text(brief(await promise));
