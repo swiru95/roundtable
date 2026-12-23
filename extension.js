@@ -27,9 +27,10 @@ const PRESETS = {
   'Ollama (local)': (m) => ({ provider: 'openai', baseUrl: 'http://localhost:11434/v1', model: m || 'qwen2.5-coder:14b', description: 'Local Ollama' }),
   'llama.cpp / vLLM / any OpenAI-compatible': (m, url) => ({ provider: 'openai', baseUrl: url, model: m, description: 'Local OpenAI-compatible server' }),
   'Claude (a specific model id)': (m) => ({ provider: 'claude-cli', model: m || 'sonnet', description: 'Claude through the claude CLI' }),
+  'GitHub Copilot (a specific model id)': (m) => ({ provider: 'copilot-cli', model: m || 'auto', description: 'GitHub Copilot CLI' }),
   'Gemini (a specific agy model slug)': (m) => ({ provider: 'agy', model: m || 'default', description: 'Gemini through agy' }),
 };
-const SOURCE_TITLE = { claude: 'Claude', gemini: 'Gemini (Antigravity)', custom: 'Custom models' };
+const SOURCE_TITLE = { claude: 'Claude', gemini: 'Gemini (Antigravity)', copilot: 'GitHub Copilot', custom: 'Custom models' };
 
 const ago = (iso) => {
   const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
@@ -171,7 +172,7 @@ async function pickModel(placeHolder, filter = () => true, source = () => regist
 function mutate(fn) { const cfg = registry.load(); fn(cfg); registry.save(cfg); }
 
 async function addModel() {
-  const kind = await vscode.window.showQuickPick(Object.keys(PRESETS), { placeHolder: 'Hand-written model (Claude and Gemini models are discovered automatically)' });
+  const kind = await vscode.window.showQuickPick(Object.keys(PRESETS), { placeHolder: 'Hand-written model (Claude, Gemini and Copilot models are discovered automatically)' });
   if (!kind) return;
   const model = await vscode.window.showInputBox({ prompt: 'Model id as the provider knows it', ignoreFocusOut: true });
   if (!model) return;
@@ -307,15 +308,17 @@ function activate(ctx) {
   });
   reg('roundtable.checkLogins', async () => {
     const run = (cmd, args) => new Promise((res) => execFile(cmd, args, { timeout: 20000 }, (err) => res(err ? (err.code === 'ENOENT' ? 'missing' : 'no') : 'yes')));
-    const [claude, agy] = await Promise.all([run('claude', ['auth', 'status']), run('agy', ['login', '--status'])]);
+    const [claude, agy, copilot] = await Promise.all([run('claude', ['auth', 'status']), run('agy', ['login', '--status']),
+      discover.discoverOne('copilot', { provider: 'copilot-cli' }).then(() => 'yes', (e) => (/not installed/.test(e.message) ? 'missing' : 'no'))]);
     const label = { yes: 'signed in', no: 'NOT signed in', missing: 'not installed' };
-    const pick = await vscode.window.showInformationMessage(`Claude: ${label[claude]} · Gemini (agy): ${label[agy]}`,
-      ...(claude === 'no' ? ['Sign in to Claude'] : []), ...(agy === 'no' ? ['Sign in to Gemini'] : []), ...(agy === 'missing' ? ['Install agy'] : []));
+    const pick = await vscode.window.showInformationMessage(`Claude: ${label[claude]} · Gemini (agy): ${label[agy]} · Copilot: ${label[copilot]}`,
+      ...(claude === 'no' ? ['Sign in to Claude'] : []), ...(agy === 'no' ? ['Sign in to Gemini'] : []), ...(agy === 'missing' ? ['Install agy'] : []), ...(copilot === 'no' ? ['Sign in to Copilot'] : []));
     const term = (name, cmd) => { const tm = vscode.window.createTerminal(name); loginTerms.add(tm); tm.show(); tm.sendText(cmd + '; echo; echo "Done. Close this terminal to fetch the models."'); };
     if (pick === 'Sign in to Claude') term('Claude login', 'claude auth login');
     if (pick === 'Sign in to Gemini') term('Gemini login', 'agy login');
+    if (pick === 'Sign in to Copilot') term('Copilot login', 'copilot login');
     if (pick === 'Install agy') vscode.env.openExternal(vscode.Uri.parse('https://antigravity.google/docs/getting-started?tab=cli'));
-    if (claude === 'yes' || agy === 'yes') refreshModels(true);
+    if (claude === 'yes' || agy === 'yes' || copilot === 'yes') refreshModels(true);
   });
   reg('roundtable.testModel', async () => {
     const n = await pickModel('Test which model?', (m) => m.enabled);

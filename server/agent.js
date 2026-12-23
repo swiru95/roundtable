@@ -9,7 +9,7 @@ const { execFile } = require('child_process');
 const registry = require('./registry');
 const tools = require('./tools');
 const ledger = require('./ledger');
-const { openaiChat, runClaudeCli, runAgy } = require('./providers');
+const { openaiChat, runClaudeCli, runAgy, runCopilot } = require('./providers');
 
 const AGENTS_DIR = path.join(registry.STATE_DIR, 'agents');
 const live = new Map(); // id -> { promise, abort }
@@ -87,7 +87,7 @@ function prune(days = 30) {
 }
 
 // ---- which files did a CLI agent change? ---------------------------------------------------------
-// claude/agy run their own tools, so we diff the working tree: path -> content hash, before and after.
+// claude/agy/copilot run their own tools, so we diff the working tree: path -> content hash, before and after.
 const git = (cwd, args) => new Promise((resolve) => execFile('git', ['-C', cwd, ...args], { maxBuffer: 16 << 20, timeout: 20_000 }, (err, out) => resolve(err ? null : out)));
 async function snapshot(root) {
   const out = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
@@ -186,6 +186,11 @@ function start({ model: modelName, task, cwd, mode = 'read', max_turns = 25 }) {
         r = { text: c.text, touched: new Set(), failed: c.isError };
         rec.usage = c.usage; rec.turns = c.turns ?? 0;
         if (c.error) rec.error = c.error;
+        if (c.notes) rec.notes = c.notes;
+      } else if (model.provider === 'copilot-cli') {
+        const c = await runCopilot(model, { task: `${SYSTEM(mode, root)}\n\nTASK:\n${task}`, cwd: root, mode, signal: ac.signal });
+        r = { text: c.text, touched: new Set(), failed: c.isError };
+        rec.usage = c.usage; rec.turns = c.turns;
         if (c.notes) rec.notes = c.notes;
       } else {
         r = await loop(model, rec, root, mode, ac.signal);

@@ -43,6 +43,7 @@ that headless). Note the fixed overhead per agent, measured on a one-line task: 
 |---|---|---|
 | `claude-cli` | `claude -p --model <alias or id>` | `claude auth login` |
 | `agy` | `agy -p` ([Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)) | `agy login` once (browser; Google SSO) |
+| `copilot-cli` | `copilot --model <id>`, task on stdin ([GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli): `brew install --cask copilot-cli`) | `copilot login`, or your `gh auth login` |
 | `openai` | any OpenAI-compatible `/chat/completions`, with Roundtable's own tool loop | none for localhost; for a LAN server that demands a key: `apiKeyCommand` (stdout is the key, cached in memory), `apiKeyFile` or `apiKeyEnv` |
 
 **Gemini note:** since 2026-06-18 Google serves personal and AI Pro/Ultra accounts through Antigravity CLI (`agy`), not Gemini CLI.
@@ -96,6 +97,11 @@ entries, which win over discovered ones of the same name). Model fields: `provid
   | `openai` (our tool loop) | no write tools exist | refused by name **and after following symlinks** | refused: secrets, `.git/`, `.claude/`, `.vscode/`, `.mcp.json`, `.envrc`, Roundtable's own files | yes, symlinks resolved |
   | `claude-cli` | `--tools Read,Grep,Glob` | deny rules generated from the same list | same list as deny rules (edit mode) | Claude Code's own permission model |
   | `agy` | `--mode plan`; anything needing approval is soft-denied headless | **none**: agy's tools are not ours | not enforced | agy's own workspace rules |
+
+  `copilot-cli`: the tool set is fixed with `--available-tools` (read: `view`, `glob`), with read and write deny rules from
+  the same secret list. `grep` is left out on purpose: in a live check it searched files the deny rules block. `exec` mode
+  adds a shell, which those rules do not cover. An existing `models.json` needs
+  `"copilot": { "provider": "copilot-cli" }` added under `sources`.
 
   `agy` is the weak spot: its read mode is the vendor's plan mode, not a hard guarantee. Keep it away from repos with credentials
   (`denyPaths`, below), or add `"sandbox": true` to its model.
