@@ -9,10 +9,12 @@ const { execFile } = require('child_process');
 const registry = require('./registry');
 const tools = require('./tools');
 const ledger = require('./ledger');
-const { openaiChat, runClaudeCli, runAgy, runCopilot } = require('./providers');
+const limits = require('./limits');
+const { openaiChat, runClaudeCli, runAgy, runCopilot, fixedEffort } = require('./providers');
 
 const AGENTS_DIR = path.join(registry.STATE_DIR, 'agents');
 const live = new Map(); // id -> { promise, abort }
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 // ---- queues -------------------------------------------------------------------------------------
 // Both are FIFO and honour cancellation while waiting. Order of acquisition is always semaphore first, then group:
@@ -131,40 +133,70 @@ async function loop(model, rec, root, mode, signal) {
       let out;
       try { out = await tools.run(root, mode, c.function.name, JSON.parse(c.function.arguments || '{}'), touched, signal); }
       catch (e) { out = `ERROR: ${e.message}`; }
-      messages.push({ role: 'tool', tool_call_id: c.id, content: String(out) });
+      const s = String(out), cap = model.maxToolChars;
+      messages.push({ role: 'tool', tool_call_id: c.id, content: cap && s.length > cap ? `${s.slice(0, cap)}\n…[cut at maxToolChars=${cap}]` : s });
     }
+    if (model.maxRunTokens && usage.input + usage.output >= model.maxRunTokens) return { text: `(stopped: reached maxRunTokens=${model.maxRunTokens} without a final answer)`, touched, truncated: true };
   }
   return { text: `(stopped: reached max_turns=${maxTurns} without a final answer)`, touched, truncated: true };
 }
 
 // denyPaths (per model or source): hosted models must not be pointed at, or above, directories you keep apart.
-function checkDeny(model, root, base) {
-  for (const d of model.denyPaths || []) {
+// The name as stored on disk. macOS ignores letter case, and plain realpathSync keeps whatever case was typed, so
+// "Secret" would not match a denied "secret".
+const realName = (p) => fs.realpathSync.native(p);
+
+// A misspelt `privatePaths` would turn the protection off without a word.
+function privatePaths(cfg) {
+  const typo = Object.keys(cfg).find((k) => k !== 'privatePaths' && /^private/i.test(k));
+  if (typo) throw new Error(`models.json: unknown key "${typo}", did you mean "privatePaths"?`);
+  const list = cfg.privatePaths || [];
+  if (!Array.isArray(list) || !list.every((p) => typeof p === 'string' && p)) throw new Error('models.json: privatePaths must be a list of paths');
+  return list;
+}
+
+// `privatePaths` (top level) is the same for every model not marked `private: true`, so a source added later is covered
+// without remembering to. Returns the resolved list, for providers that can enforce it themselves too.
+function checkDeny(model, root, base, privatePaths = []) {
+  const deny = [...(model.denyPaths || []), ...(model.private === true ? [] : privatePaths)];
+  return deny.map((d) => {
     const abs = path.resolve(base, d.replace(/^~(?=\/|$)/, os.homedir()));
-    let dp = abs; try { dp = fs.realpathSync(abs); } catch { /* not created yet */ }
-    if (root === dp || root.startsWith(dp + path.sep)) throw new Error(`cwd ${root} is inside denied path ${dp} for model "${model.name}"`);
-    if (dp.startsWith(root + path.sep)) throw new Error(`cwd ${root} contains denied path ${dp} for model "${model.name}"; point it at a narrower directory`);
-  }
+    let dp = abs; try { dp = realName(abs); } catch { /* not created yet */ }
+    // these characters would split or truncate the rule handed to claude
+    if (/[,()*\n]/.test(dp)) throw new Error(`denied path ${dp}: the characters , ( ) * are not supported`);
+    const hint = model.private === true ? '' : ' Use a model marked private for this.';
+    if (root === dp || root.startsWith(dp + path.sep)) throw new Error(`cwd ${root} is inside denied path ${dp} for model "${model.name}".${hint}`);
+    if (dp.startsWith(root + path.sep)) throw new Error(`cwd ${root} contains denied path ${dp} for model "${model.name}"; point it at a narrower directory.${hint}`);
+    return dp;
+  });
 }
 
 // Starts an agent; returns { id, promise }. promise always resolves with the final record.
-function start({ model: modelName, task, cwd, mode = 'read', max_turns = 25 }) {
+function start({ model: modelName, task, cwd, mode = 'read', max_turns = 25, effort }) {
   const model = registry.resolve(modelName);
   if (!['read', 'edit', 'exec'].includes(mode)) throw new Error(`mode must be read|edit|exec, got "${mode}"`);
   if (mode === 'exec' && !model.allowExec) throw new Error(`model "${model.name}" does not have allowExec: true in models.json`);
   if (!task || !task.trim()) throw new Error('task is empty');
-  const base = fs.realpathSync(process.env.ROUNDTABLE_CWD || process.cwd());
-  const root = fs.realpathSync(path.resolve(base, cwd || '.'));
-  const extra = (registry.load().allowedRoots || []).map((r) => { try { return fs.realpathSync(r); } catch { return null; } }).filter(Boolean);
+  const fixed = fixedEffort(model);
+  const level = fixed ? undefined : effort || model.effort; // the caller's choice, else the model's configured default
+  if ((effort || level) && !EFFORTS.includes(effort || level)) throw new Error(`effort must be ${EFFORTS.join('|')}, got "${effort || level}"`);
+  limits.load(); limits.checkCaps(model); // a broken `limits` block is an error now, not after the run has waited its turn
+  const base = realName(process.env.ROUNDTABLE_CWD || process.cwd());
+  const root = realName(path.resolve(base, cwd || '.'));
+  const extra = (registry.load().allowedRoots || []).map((r) => { try { return realName(r); } catch { return null; } }).filter(Boolean);
   if (![base, ...extra].some((r) => root === r || root.startsWith(r + path.sep))) {
     throw new Error(`cwd ${root} is outside the workspace ${base}; add it to "allowedRoots" in models.json if intended`);
   }
-  checkDeny(model, root, base);
+  const denied = checkDeny(model, root, base, privatePaths(registry.load()));
   const id = crypto.randomBytes(4).toString('hex');
   const rec = {
     id, model: model.name, provider: model.provider, mode, cwd: root, task,
-    status: 'running', started: new Date().toISOString(), turns: 0, max_turns, pid: process.pid,
+    status: 'running', started: new Date().toISOString(), turns: 0, max_turns, pid: process.pid, admitted: false,
   };
+  if (level && model.provider !== 'openai') rec.effort = level;
+  // OpenAI-compatible servers have no common effort switch (set `extraBody` on the model instead).
+  if (effort && model.provider === 'openai') rec.notes = 'effort is ignored for OpenAI-compatible models';
+  if (effort && fixed) rec.notes = `effort is ignored: it is part of the model name "${model.model}"`;
   write(rec);
   const ac = new AbortController();
   const promise = (async () => {
@@ -173,25 +205,34 @@ function start({ model: modelName, task, cwd, mode = 'read', max_turns = 25 }) {
       rec.status = 'queued'; write(rec);
       releaseSem = await semQ.acquire({}, ac.signal);
       if (model.group) releaseGroup = await groupAcquire(model.group, model.name, ac.signal);
-      rec.status = 'running'; write(rec);
+      // A slow vendor lookup must not keep a cancelled run (and its slot) waiting.
+      const aborted = new Promise((_, reject) => ac.signal.addEventListener('abort', () => reject(new Error('cancelled while checking quota')), { once: true }));
+      const quotaNote = await Promise.race([aborted, limits.checkQuota(model.name, model).catch((e) => { throw Object.assign(e, { refused: true }); })]);
+      if (ac.signal.aborted) throw new Error('cancelled while queued');
+      // From here to the write there is no await, so two runs cannot both take the last slot of a limit.
+      try { limits.checkSpent(model.name, listAll().filter((r) => r.id !== id)); }
+      catch (e) { throw Object.assign(e, { refused: true }); }
+      if (quotaNote) rec.notes = [rec.notes, quotaNote].filter(Boolean).join('; ');
+      rec.status = 'running'; rec.admitted = true; write(rec);
       const before = model.provider === 'openai' ? null : await snapshot(root);
       let r;
       if (model.provider === 'claude-cli') {
-        const c = await runClaudeCli(model, { task, system: SYSTEM(mode, root), cwd: root, mode, signal: ac.signal });
-        r = { text: c.text, touched: new Set(), failed: c.isError };
-        rec.usage = c.usage; rec.turns = c.turns ?? 0;
-        if (c.cost_usd != null) rec.cost_usd = c.cost_usd; // API-equivalent price; a subscription is not billed per token
-      } else if (model.provider === 'agy') {
-        const c = await runAgy(model, { task: `${SYSTEM(mode, root)}\n\nTASK:\n${task}`, cwd: root, mode, signal: ac.signal });
+        const c = await runClaudeCli({ ...model, denyPaths: denied }, { task, system: SYSTEM(mode, root), cwd: root, mode, effort: level, signal: ac.signal });
         r = { text: c.text, touched: new Set(), failed: c.isError };
         rec.usage = c.usage; rec.turns = c.turns ?? 0;
         if (c.error) rec.error = c.error;
-        if (c.notes) rec.notes = c.notes;
+        if (c.cost_usd != null) rec.cost_usd = c.cost_usd; // API-equivalent price; a subscription is not billed per token
+      } else if (model.provider === 'agy') {
+        const c = await runAgy(model, { task: `${SYSTEM(mode, root)}\n\nTASK:\n${task}`, cwd: root, mode, effort: level, signal: ac.signal });
+        r = { text: c.text, touched: new Set(), failed: c.isError };
+        rec.usage = c.usage; rec.turns = c.turns ?? 0;
+        if (c.error) rec.error = c.error;
+        if (c.notes) rec.notes = [rec.notes, c.notes].filter(Boolean).join('; ');
       } else if (model.provider === 'copilot-cli') {
-        const c = await runCopilot(model, { task: `${SYSTEM(mode, root)}\n\nTASK:\n${task}`, cwd: root, mode, signal: ac.signal });
+        const c = await runCopilot(model, { task: `${SYSTEM(mode, root)}\n\nTASK:\n${task}`, cwd: root, mode, effort: level, signal: ac.signal });
         r = { text: c.text, touched: new Set(), failed: c.isError };
         rec.usage = c.usage; rec.turns = c.turns;
-        if (c.notes) rec.notes = c.notes;
+        if (c.notes) rec.notes = [rec.notes, c.notes].filter(Boolean).join('; ');
       } else {
         r = await loop(model, rec, root, mode, ac.signal);
       }
@@ -204,12 +245,13 @@ function start({ model: modelName, task, cwd, mode = 'read', max_turns = 25 }) {
       rec.result = r.text;
       rec.files_changed = [...r.touched];
     } catch (e) {
-      rec.status = ac.signal.aborted ? 'cancelled' : 'failed';
+      rec.status = ac.signal.aborted ? 'cancelled' : e.refused ? 'refused' : 'failed';
       rec.error = e.message;
     } finally { releaseGroup(); releaseSem(); }
     rec.finished = new Date().toISOString();
     write(rec);
-    try { ledger.append(rec, listAll); } catch { /* accounting must never fail an agent */ }
+    // Accounting must never fail an agent, but a ledger that cannot be written means limits stop counting: say so.
+    try { if (rec.admitted) ledger.append(rec, listAll); } catch (e) { process.stderr.write(`roundtable: usage ledger not written, limits will not count run ${id}: ${e.message}\n`); }
     live.delete(id);
     return rec;
   })();

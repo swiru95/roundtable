@@ -15,7 +15,14 @@
       "group": "local",
       "apiKeyCommand": "pass show llm/api-key",
       "defaults": {
-        "timeoutMs": 600000
+        "timeoutMs": 600000,
+        "maxToolChars": 60000,
+        "maxRunTokens": 2000000,
+        "extraBody": {
+          "chat_template_kwargs": {
+            "enable_thinking": false
+          }
+        }
       }
     }
   },
@@ -33,7 +40,32 @@
       "maxTokens": 16384,
       "retryDelayMs": 8000,
       "description": "Slow deliberate reasoning. First call loads the model and unloads Coder."
+    },
+    "claude:haiku": {
+      "effort": "low",
+      "autoCompactWindow": 100000,
+      "description": "Finding things, summaries, extraction, log reading."
+    },
+    "claude:sonnet": {
+      "effort": "medium",
+      "description": "Default worker: edits, tests, normal review."
+    },
+    "claude:opus": {
+      "effort": "medium",
+      "description": "Validates finished work; architecture and security."
     }
   },
-  "models": {}
+  "models": {},
+  "limits": {
+    "*": {
+      "runs_per_day": 100
+    },
+    "claude": {
+      "min_remaining_percent": 10
+    },
+    "copilot": {
+      "runs_per_day": 10,
+      "min_remaining_percent": 5
+    }
+  }
 }

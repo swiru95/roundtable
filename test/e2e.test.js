@@ -72,7 +72,7 @@ test('protocol: tools/list and list_models', async (ctx) => {
   const t = await setup([]);
   ctx.after(() => t.done());
   const l = await t.c.rpc('tools/list', {});
-  assert.deepStrictEqual(l.result.tools.map((x) => x.name).sort(), ['agent_result', 'cancel_agent', 'list_agents', 'list_models', 'spawn_agent', 'usage']);
+  assert.deepStrictEqual(l.result.tools.map((x) => x.name).sort(), ['agent_result', 'cancel_agent', 'limits', 'list_agents', 'list_models', 'spawn_agent', 'usage']);
   const m = (await t.c.call('list_models', {})).data;
   assert.strictEqual(m.find((x) => x.name === 'mock').ready, true);
   assert.strictEqual(m.find((x) => x.name === 'mock').default, true);

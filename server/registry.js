@@ -82,7 +82,7 @@ function describe(name, m, isDefault) {
     description: m.description || '', enabled: m.enabled !== false, default: !!isDefault,
     ready: m.enabled !== false && keyOk,
     ...(keyOk ? {} : needsKey && !process.env[m.apiKeyEnv] ? { missing_env: m.apiKeyEnv } : { problem: `${m.command || CLI[m.provider]} not found on PATH` }),
-    allowExec: !!m.allowExec, ...(m.group ? { group: m.group } : {}),
+    allowExec: !!m.allowExec, ...(m.effort ? { effort: m.effort } : {}), ...(m.group ? { group: m.group } : {}),
   };
 }
 
@@ -167,4 +167,4 @@ function resolve(name) {
   return { name: key, ...e.cfg };
 }
 
-module.exports = { CONFIG_PATH, STATE_DIR, DISCOVERED_PATH, atomicWrite, privateDir, missingEnabled, PROVIDERS, load, save, list, listAll, resolve, validate, describe, setEnabled, ensureSources, loadDiscovered, saveDiscovered };
+module.exports = { entries, CONFIG_PATH, STATE_DIR, DISCOVERED_PATH, atomicWrite, privateDir, missingEnabled, PROVIDERS, load, save, list, listAll, resolve, validate, describe, setEnabled, ensureSources, loadDiscovered, saveDiscovered };

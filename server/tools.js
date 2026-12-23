@@ -40,9 +40,13 @@ const isProtectedWrite = (p) => isSecret(p) || WRITE_RES.some((re) => re.test(po
 function confine(root, p) {
   const abs = path.resolve(root, p || '.');
   // resolve symlinks on the deepest existing ancestor so a link cannot point outside root
+  // lstat, not existsSync: a link to a file that does not exist yet is still a link, and writing through it would
+  // create that file wherever it points.
+  const present = (f) => { try { fs.lstatSync(f); return true; } catch { return false; } };
   let probe = abs;
-  while (!fs.existsSync(probe) && probe !== path.dirname(probe)) probe = path.dirname(probe);
-  const real = fs.realpathSync(probe);
+  while (!present(probe) && probe !== path.dirname(probe)) probe = path.dirname(probe);
+  let real;
+  try { real = fs.realpathSync(probe); } catch { throw new Error(`path escapes the working directory: ${p} goes through a broken symlink`); }
   const realRoot = fs.realpathSync(root);
   if (real !== realRoot && !real.startsWith(realRoot + path.sep)) {
     throw new Error(`path escapes the working directory: ${p}`);
